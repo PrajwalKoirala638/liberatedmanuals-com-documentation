@@ -34,6 +34,9 @@ const ( // fixed settings
 	requestInterval = 11 * time.Second                                                                                                 // under 6 requests per minute
 	throttleDelay   = 2 * time.Minute                                                                                                  // wait after being throttled
 	throttleMessage = "accesses are throttled"                                                                                         // text the site sends
+	forbiddenLimit  = 3                                                                                                                // 403 waits per file, and blocked files in a row
+	blockedDelay    = 15 * time.Minute                                                                                                 // long wait when the server keeps refusing
+	blockedLimit    = 4                                                                                                                // long waits without a download before stopping
 ) // end of settings
 
 var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`) // every link: double, single or no quotes
@@ -41,6 +44,8 @@ var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\
 var errPermanent = errors.New("permanent failure") // marks errors not worth retrying
 
 var errThrottled = errors.New("throttled by the server") // wait, then try again
+
+var errForbidden = fmt.Errorf("%w: HTTP status 403", errPermanent) // refused by the server
 
 var nextRequestTime time.Time // earliest start of the next request
 
@@ -50,6 +55,7 @@ const ( // possible results
 	statusDownloaded downloadStatus = iota // saved now
 	statusSkipped                          // already on disk
 	statusFailed                           // could not be saved
+	statusBlocked                          // still refused after waiting
 ) // end of results
 
 type downloadJob struct { // one unit of work
@@ -155,6 +161,10 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 	switch code := response.StatusCode; { // classify the status
 	case code == http.StatusOK: // success
 		return handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
+	case code == http.StatusForbidden: // refused
+		reason, _ := io.ReadAll(io.LimitReader(response.Body, 300))            // why, if the server says
+		slog.Debug("server refused", "status", code, "reason", string(reason)) // show it
+		return errForbidden                                                    // wait before trying again
 	case code == http.StatusTooManyRequests: // rate limit
 		return errThrottled // wait and retry
 	case code == http.StatusRequestTimeout: // temporary refusal
@@ -177,13 +187,18 @@ func pause(parent context.Context, delay time.Duration) error { // wait, unless 
 } // end of pause
 
 func fetchWithRetry(parent context.Context, client *http.Client, address string, handler responseHandler) error { // retry wrapper
-	attempt := 1 // first try
+	attempt := 1        // first try
+	forbiddenWaits := 0 // waits caused by 403
 retry: // jump target for another try
-	slog.Debug("requesting", "url", address, "attempt", attempt)    // log the try
-	fetchError := fetchOnce(parent, client, address, handler)       // perform it
-	if errors.Is(fetchError, errThrottled) && parent.Err() == nil { // throttled
-		slog.Info("throttled, waiting", "delay", throttleDelay, "url", address) // explain the pause
-		if waitError := pause(parent, throttleDelay); waitError != nil {        // wait it out
+	slog.Debug("requesting", "url", address, "attempt", attempt)                             // log the try
+	fetchError := fetchOnce(parent, client, address, handler)                                // perform it
+	retryForbidden := errors.Is(fetchError, errForbidden) && forbiddenWaits < forbiddenLimit // 403 worth another try
+	if (errors.Is(fetchError, errThrottled) || retryForbidden) && parent.Err() == nil {      // wait and retry
+		if retryForbidden { // limited retries
+			forbiddenWaits++ // count this wait
+		} // end of check
+		slog.Info("server is limiting us, waiting", "delay", throttleDelay, "url", address) // explain the pause
+		if waitError := pause(parent, throttleDelay); waitError != nil {                    // wait it out
 			return waitError // Ctrl+C
 		} // end of check
 		goto retry // does not use up an attempt
@@ -261,7 +276,10 @@ func downloadOne(parent context.Context, client *http.Client, job downloadJob) d
 	} // end of check
 	if downloadError := fetchWithRetry(parent, client, job.address, fileHandler{destination}); downloadError != nil { // download
 		slog.Error("download failed", "url", job.address, "error", downloadError) // log failure
-		return statusFailed                                                       // report failure
+		if errors.Is(downloadError, errForbidden) {                               // refused every time
+			return statusBlocked // report the block
+		} // end of check
+		return statusFailed // report failure
 	} // end of check
 	slog.Info("downloaded", "file", destination) // log success
 	return statusDownloaded                      // report success
@@ -292,18 +310,45 @@ func run() error { // program logic, so deferred calls run before exit
 	} // end of check
 
 	slog.Info("starting downloads", "files", len(jobs), "longestWait", time.Duration(len(jobs))*requestInterval) // time estimate
-	totals := map[downloadStatus]int{}                                                                           // count by outcome
-	for _, job := range jobs {                                                                                   // one file at a time
-		if parent.Err() != nil { // Ctrl+C
-			break // stop downloading
+	statuses := map[int]downloadStatus{}                                                                         // latest result of each job
+	blockedInRow := 0                                                                                            // refused files without a success
+	firstBlocked := 0                                                                                            // where the refusals began
+	longWaits := 0                                                                                               // long waits without a download
+	for index := 0; index < len(jobs) && parent.Err() == nil; index++ {                                          // one file at a time
+		status := downloadOne(parent, client, jobs[index]) // download one
+		statuses[index] = status                           // remember the result
+		switch status {                                    // watch for a lasting block
+		case statusBlocked: // refused
+			if blockedInRow == 0 { // first refusal
+				firstBlocked = index // remember the place
+			} // end of check
+			blockedInRow++ // count it
+		case statusDownloaded: // access works
+			blockedInRow, longWaits = 0, 0 // start over
+		} // end of switch
+		if blockedInRow < forbiddenLimit { // not blocked
+			continue // next file
 		} // end of check
-		totals[downloadOne(parent, client, job)]++ // download and tally
+		if longWaits >= blockedLimit { // still refused after every wait
+			slog.Error("stopping: the server keeps refusing downloads") // explain
+			break                                                       // stop asking
+		} // end of check
+		longWaits++                                                                        // count this wait
+		slog.Info("waiting before trying again", "delay", blockedDelay, "wait", longWaits) // explain the pause
+		if pause(parent, blockedDelay) != nil {                                            // Ctrl+C
+			break // stop waiting
+		} // end of check
+		index, blockedInRow = firstBlocked-1, 0 // go back to the refused files
 	} // end of loop
-	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", totals[statusFailed]) // summary
-	if parent.Err() != nil {                                                                                                                            // interrupted
+	totals := map[downloadStatus]int{} // count by outcome
+	for _, status := range statuses {  // read results
+		totals[status]++ // tally
+	} // end of loop
+	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", totals[statusFailed]+totals[statusBlocked]) // summary
+	if parent.Err() != nil {                                                                                                                                                  // interrupted
 		return parent.Err() // report it
-	} else if totals[statusFailed] > 0 { // partial failure
-		return fmt.Errorf("%d downloads failed", totals[statusFailed]) // report it
+	} else if totals[statusFailed]+totals[statusBlocked] > 0 { // partial failure
+		return fmt.Errorf("%d downloads failed", totals[statusFailed]+totals[statusBlocked]) // report it
 	} // end of check
 	return nil // full success
 } // end of run

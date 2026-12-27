@@ -18,24 +18,22 @@ import ( // standard library only
 	"path/filepath" // local path handling
 	"regexp"        // finding links
 	"strings"       // string helpers
-	"sync"          // waiting for workers
 	"time"          // durations
 ) // end of imports
 
 const ( // fixed settings
-	pageAddress     = "https://www.liberatedmanuals.com/all.mpl" // page listing the manuals
-	outputDirectory = "PDFs"                                     // download folder
-	userAgent       = "manual-downloader/1.0"                    // identifies this program
-	workerCount     = 4                                          // parallel downloads, kept polite
-	maximumAttempts = 3                                          // tries per request
-	requestTimeout  = 30 * time.Minute                           // hard limit for one request
-	idleTimeout     = 60 * time.Second                           // limit for receiving no data
-	connectTimeout  = 15 * time.Second                           // limit for connecting
-	headerTimeout   = 30 * time.Second                           // limit for response headers
-	maximumPageSize = 50 << 20                                   // 50 MiB cap on the listing page
+	pageAddress     = "https://www.liberatedmanuals.com/all.mpl"                                                                       // page listing the manuals
+	outputDirectory = "PDFs"                                                                                                           // download folder
+	userAgent       = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" // browser identity
+	maximumAttempts = 3                                                                                                                // tries per request
+	requestTimeout  = 30 * time.Minute                                                                                                 // hard limit for one request
+	idleTimeout     = 60 * time.Second                                                                                                 // limit for receiving no data
+	connectTimeout  = 15 * time.Second                                                                                                 // limit for connecting
+	headerTimeout   = 30 * time.Second                                                                                                 // limit for response headers
+	maximumPageSize = 50 << 20                                                                                                         // 50 MiB cap on the listing page
 ) // end of settings
 
-var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*["']\s*([^"']+?\.pdf(?:[?#][^"']*)?)\s*["']`) // PDF links
+var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`) // every link: double, single or no quotes
 
 var errPermanent = errors.New("permanent failure") // marks errors not worth retrying
 
@@ -127,9 +125,10 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 	if requestError != nil {                                                                          // bad URL
 		return fmt.Errorf("%w: %v", errPermanent, requestError) // do not retry
 	} // end of check
-	request.Header.Set("User-Agent", userAgent)   // identify ourselves
-	response, responseError := client.Do(request) // send request
-	if responseError != nil {                     // network failure
+	request.Header.Set("User-Agent", userAgent)                   // send the browser identity
+	request.Header.Set("Accept", "text/html,application/pdf,*/*") // some servers expect this
+	response, responseError := client.Do(request)                 // send request
+	if responseError != nil {                                     // network failure
 		return responseError // retryable
 	} // end of check
 	defer response.Body.Close() // free the connection
@@ -146,6 +145,16 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 	} // end of switch
 } // end of fetchOnce
 
+func pause(parent context.Context, delay time.Duration) error { // wait, unless cancelled
+	var cancelled <-chan struct{} = parent.Done() // closed on Ctrl+C
+	select {                                      // first event wins
+	case <-cancelled: // interrupted
+		return parent.Err() // stop now
+	case <-time.After(delay): // delay elapsed
+		return nil // continue
+	} // end of select
+} // end of pause
+
 func fetchWithRetry(parent context.Context, client *http.Client, address string, handler responseHandler) error { // retry wrapper
 	attempt := 1 // first try
 retry: // jump target for another try
@@ -154,12 +163,10 @@ retry: // jump target for another try
 	if fetchError == nil || errors.Is(fetchError, errPermanent) || attempt >= maximumAttempts || parent.Err() != nil { // finished
 		return fetchError // success or final error
 	} // end of check
-	slog.Debug("will retry", "url", address, "error", fetchError) // log the reason
-	select {                                                      // wait, unless cancelled
-	case <-parent.Done(): // Ctrl+C
-		return parent.Err() // stop now
-	case <-time.After(time.Duration(attempt*attempt) * 2 * time.Second): // growing delay
-	} // end of select
+	slog.Debug("will retry", "url", address, "error", fetchError)                                   // log the reason
+	if waitError := pause(parent, time.Duration(attempt*attempt)*2*time.Second); waitError != nil { // growing delay
+		return waitError // Ctrl+C
+	} // end of check
 	attempt++  // count the try
 	goto retry // try again
 } // end of fetchWithRetry
@@ -184,12 +191,16 @@ func extractJobs(content []byte, baseAddress *url.URL) []downloadJob { // unique
 	duplicates := 0                    // removed count
 
 	for _, match := range linkPattern.FindAllSubmatch(content, -1) { // every PDF link
-		reference, parseError := url.Parse(html.UnescapeString(string(match[1]))) // decode and parse
-		if parseError != nil {                                                    // malformed link
-			slog.Debug("bad link", "link", string(match[1]), "error", parseError) // report it
-			continue                                                              // next link
+		link := strings.TrimSpace(html.UnescapeString(string(match[1]) + string(match[2]) + string(match[3]))) // only one group is filled
+		reference, parseError := url.Parse(link)                                                               // parse the link
+		if parseError != nil {                                                                                 // malformed link
+			slog.Debug("bad link", "link", link, "error", parseError) // report it
+			continue                                                  // next link
 		} // end of check
-		address := baseAddress.ResolveReference(reference)                                                                          // make absolute
+		address := baseAddress.ResolveReference(reference)             // make absolute
+		if !strings.HasSuffix(strings.ToLower(address.Path), ".pdf") { // not a PDF
+			continue // next link
+		} // end of check
 		address.Fragment = ""                                                                                                       // fragments do not change the file
 		if !strings.EqualFold(strings.TrimPrefix(address.Hostname(), "www."), strings.TrimPrefix(baseAddress.Hostname(), "www.")) { // other site
 			slog.Debug("ignoring external link", "url", address.String()) // report it
@@ -247,37 +258,17 @@ func run() error { // program logic, so deferred calls run before exit
 	} // end of check
 	jobs := extractJobs(page.content, page.finalAddress) // build the unique list
 	if len(jobs) == 0 {                                  // layout change or block page
-		return errors.New("no PDF links found") // fail loudly
+		preview := page.content[:min(len(page.content), 500)]                                                                  // start of the response
+		slog.Debug("unexpected page", "url", page.finalAddress.String(), "bytes", len(page.content), "start", string(preview)) // show what arrived
+		return errors.New("no PDF links found")                                                                                // fail loudly
 	} // end of check
 
-	jobQueue := make(chan downloadJob)              // work to do
-	results := make(chan downloadStatus, len(jobs)) // outcomes, never blocks
-	var workers sync.WaitGroup                      // tracks workers
-	for range workerCount {                         // start the pool
-		workers.Add(1) // register worker
-		go func() {    // run concurrently
-			defer workers.Done()        // signal completion
-			for job := range jobQueue { // take jobs until closed
-				results <- downloadOne(parent, client, job) // process and report
-			} // end of job loop
-		}() // start goroutine
-	} // end of pool
-
-queueLoop: // label to leave the loop from inside select
-	for _, job := range jobs { // hand out work
-		select { // send or stop
-		case jobQueue <- job: // a worker took it
-		case <-parent.Done(): // Ctrl+C
-			break queueLoop // stop queuing
-		} // end of select
-	} // end of loop
-	close(jobQueue) // no more work
-	workers.Wait()  // let workers finish
-	close(results)  // no more outcomes
-
 	totals := map[downloadStatus]int{} // count by outcome
-	for status := range results {      // read outcomes
-		totals[status]++ // tally
+	for _, job := range jobs {         // one file at a time
+		if parent.Err() != nil { // Ctrl+C
+			break // stop downloading
+		} // end of check
+		totals[downloadOne(parent, client, job)]++ // download and tally
 	} // end of loop
 	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", totals[statusFailed]) // summary
 	if parent.Err() != nil {                                                                                                                            // interrupted

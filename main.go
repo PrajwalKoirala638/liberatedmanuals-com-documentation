@@ -31,11 +31,18 @@ const ( // fixed settings
 	connectTimeout  = 15 * time.Second                                                                                                 // limit for connecting
 	headerTimeout   = 30 * time.Second                                                                                                 // limit for response headers
 	maximumPageSize = 50 << 20                                                                                                         // 50 MiB cap on the listing page
+	requestInterval = 11 * time.Second                                                                                                 // under 6 requests per minute
+	throttleDelay   = 2 * time.Minute                                                                                                  // wait after being throttled
+	throttleMessage = "accesses are throttled"                                                                                         // text the site sends
 ) // end of settings
 
 var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`) // every link: double, single or no quotes
 
 var errPermanent = errors.New("permanent failure") // marks errors not worth retrying
+
+var errThrottled = errors.New("throttled by the server") // wait, then try again
+
+var nextRequestTime time.Time // earliest start of the next request
 
 type downloadStatus int // result of one download
 
@@ -67,6 +74,9 @@ func (handler *pageHandler) handle(body io.Reader, finalAddress *url.URL) error 
 	if len(content) > maximumPageSize { // refuse a truncated list
 		return fmt.Errorf("%w: page is too large", errPermanent) // do not retry
 	} // end of check
+	if strings.Contains(strings.ToLower(string(content)), throttleMessage) { // throttle notice
+		return errThrottled // wait and retry
+	} // end of check
 	handler.content, handler.finalAddress = content, finalAddress // keep results
 	return nil                                                    // success
 } // end of handle
@@ -88,6 +98,10 @@ func (handler fileHandler) handle(body io.Reader, _ *url.URL) error { // write t
 		return fmt.Errorf("reading header: %w", readError) // retryable
 	} // end of check
 	if string(header) != "%PDF-" { // reject HTML error pages
+		notice, _ := io.ReadAll(io.LimitReader(body, 4096))                                    // read the message
+		if strings.Contains(strings.ToLower(string(header)+string(notice)), throttleMessage) { // throttle notice
+			return errThrottled // wait and retry
+		} // end of check
 		return fmt.Errorf("%w: response is not a PDF", errPermanent) // do not retry
 	} // end of check
 	if _, writeError := temporaryFile.Write(header); writeError != nil { // keep the signature
@@ -116,6 +130,11 @@ func (reader idleReader) Read(buffer []byte) (int, error) { // read and reset th
 } // end of Read
 
 func fetchOnce(parent context.Context, client *http.Client, address string, handler responseHandler) error { // one request
+	if waitError := pause(parent, time.Until(nextRequestTime)); waitError != nil { // pace requests
+		return waitError // Ctrl+C
+	} // end of check
+	nextRequestTime = time.Now().Add(requestInterval) // reserve the next slot
+
 	requestContext, cancel := context.WithTimeout(parent, requestTimeout) // hard deadline
 	defer cancel()                                                        // release resources
 	idleTimer := time.AfterFunc(idleTimeout, cancel)                      // stall deadline
@@ -136,7 +155,9 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 	switch code := response.StatusCode; { // classify the status
 	case code == http.StatusOK: // success
 		return handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
-	case code == http.StatusRequestTimeout, code == http.StatusTooManyRequests: // temporary refusal
+	case code == http.StatusTooManyRequests: // rate limit
+		return errThrottled // wait and retry
+	case code == http.StatusRequestTimeout: // temporary refusal
 		fallthrough // same treatment as server errors
 	case code >= http.StatusInternalServerError: // server error
 		return fmt.Errorf("temporary HTTP status %d", code) // retryable
@@ -158,8 +179,15 @@ func pause(parent context.Context, delay time.Duration) error { // wait, unless 
 func fetchWithRetry(parent context.Context, client *http.Client, address string, handler responseHandler) error { // retry wrapper
 	attempt := 1 // first try
 retry: // jump target for another try
-	slog.Debug("requesting", "url", address, "attempt", attempt)                                                       // log the try
-	fetchError := fetchOnce(parent, client, address, handler)                                                          // perform it
+	slog.Debug("requesting", "url", address, "attempt", attempt)    // log the try
+	fetchError := fetchOnce(parent, client, address, handler)       // perform it
+	if errors.Is(fetchError, errThrottled) && parent.Err() == nil { // throttled
+		slog.Info("throttled, waiting", "delay", throttleDelay, "url", address) // explain the pause
+		if waitError := pause(parent, throttleDelay); waitError != nil {        // wait it out
+			return waitError // Ctrl+C
+		} // end of check
+		goto retry // does not use up an attempt
+	} // end of check
 	if fetchError == nil || errors.Is(fetchError, errPermanent) || attempt >= maximumAttempts || parent.Err() != nil { // finished
 		return fetchError // success or final error
 	} // end of check
@@ -263,8 +291,9 @@ func run() error { // program logic, so deferred calls run before exit
 		return errors.New("no PDF links found")                                                                                // fail loudly
 	} // end of check
 
-	totals := map[downloadStatus]int{} // count by outcome
-	for _, job := range jobs {         // one file at a time
+	slog.Info("starting downloads", "files", len(jobs), "longestWait", time.Duration(len(jobs))*requestInterval) // time estimate
+	totals := map[downloadStatus]int{}                                                                           // count by outcome
+	for _, job := range jobs {                                                                                   // one file at a time
 		if parent.Err() != nil { // Ctrl+C
 			break // stop downloading
 		} // end of check

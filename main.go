@@ -1,0 +1,297 @@
+// Command main downloads every PDF linked from a web page into the PDFs folder.
+package main // executable program
+
+import ( // standard library only
+	"context"       // cancellation and timeouts
+	"crypto/sha256" // hashes to separate clashing file names
+	"errors"        // error creation and inspection
+	"fmt"           // string formatting
+	"html"          // decoding HTML entities
+	"io"            // stream copying
+	"log/slog"      // levelled logging
+	"net"           // dial settings
+	"net/http"      // HTTP client
+	"net/url"       // URL parsing
+	"os"            // files and exit codes
+	"os/signal"     // Ctrl+C handling
+	"path"          // URL path handling
+	"path/filepath" // local path handling
+	"regexp"        // finding links
+	"strings"       // string helpers
+	"sync"          // waiting for workers
+	"time"          // durations
+) // end of imports
+
+const ( // fixed settings
+	pageAddress     = "https://www.liberatedmanuals.com/all.mpl" // page listing the manuals
+	outputDirectory = "PDFs"                                     // download folder
+	userAgent       = "manual-downloader/1.0"                    // identifies this program
+	workerCount     = 4                                          // parallel downloads, kept polite
+	maximumAttempts = 3                                          // tries per request
+	requestTimeout  = 30 * time.Minute                           // hard limit for one request
+	idleTimeout     = 60 * time.Second                           // limit for receiving no data
+	connectTimeout  = 15 * time.Second                           // limit for connecting
+	headerTimeout   = 30 * time.Second                           // limit for response headers
+	maximumPageSize = 50 << 20                                   // 50 MiB cap on the listing page
+) // end of settings
+
+var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*["']\s*([^"']+?\.pdf(?:[?#][^"']*)?)\s*["']`) // PDF links
+
+var errPermanent = errors.New("permanent failure") // marks errors not worth retrying
+
+type downloadStatus int // result of one download
+
+const ( // possible results
+	statusDownloaded downloadStatus = iota // saved now
+	statusSkipped                          // already on disk
+	statusFailed                           // could not be saved
+) // end of results
+
+type downloadJob struct { // one unit of work
+	address  string // URL to fetch
+	fileName string // local file name
+} // end of downloadJob
+
+type responseHandler interface { // consumes a successful response body
+	handle(body io.Reader, finalAddress *url.URL) error // process the stream
+} // end of responseHandler
+
+type pageHandler struct { // collects the listing page
+	content      []byte   // page bytes
+	finalAddress *url.URL // address after redirects
+} // end of pageHandler
+
+func (handler *pageHandler) handle(body io.Reader, finalAddress *url.URL) error { // read the page
+	content, readError := io.ReadAll(io.LimitReader(body, maximumPageSize+1)) // bounded read
+	if readError != nil {                                                     // network problem
+		return readError // retryable
+	} // end of check
+	if len(content) > maximumPageSize { // refuse a truncated list
+		return fmt.Errorf("%w: page is too large", errPermanent) // do not retry
+	} // end of check
+	handler.content, handler.finalAddress = content, finalAddress // keep results
+	return nil                                                    // success
+} // end of handle
+
+type fileHandler struct { // saves a PDF
+	destination string // final file path
+} // end of fileHandler
+
+func (handler fileHandler) handle(body io.Reader, _ *url.URL) error { // write the file safely
+	temporaryFile, createError := os.CreateTemp(outputDirectory, "*.part") // partial files never look complete
+	if createError != nil {                                                // disk problem
+		return fmt.Errorf("%w: %v", errPermanent, createError) // do not retry
+	} // end of check
+	defer os.Remove(temporaryFile.Name()) // clean up (harmless after rename)
+	defer temporaryFile.Close()           // close on every path
+
+	header := make([]byte, 5)                                        // room for the PDF signature
+	if _, readError := io.ReadFull(body, header); readError != nil { // read the signature
+		return fmt.Errorf("reading header: %w", readError) // retryable
+	} // end of check
+	if string(header) != "%PDF-" { // reject HTML error pages
+		return fmt.Errorf("%w: response is not a PDF", errPermanent) // do not retry
+	} // end of check
+	if _, writeError := temporaryFile.Write(header); writeError != nil { // keep the signature
+		return writeError // report failure
+	} // end of check
+	if _, copyError := io.Copy(temporaryFile, body); copyError != nil { // stream the rest
+		return copyError // short or stalled download
+	} // end of check
+	if closeError := temporaryFile.Close(); closeError != nil { // flush to disk
+		return closeError // report failure
+	} // end of check
+	return os.Rename(temporaryFile.Name(), handler.destination) // publish the complete file
+} // end of handle
+
+type idleReader struct { // detects stalled transfers
+	source io.Reader   // wrapped stream
+	timer  *time.Timer // cancels the request when it fires
+} // end of idleReader
+
+func (reader idleReader) Read(buffer []byte) (int, error) { // read and reset the timer
+	count, readError := reader.source.Read(buffer) // read from the network
+	if count > 0 {                                 // data arrived
+		reader.timer.Reset(idleTimeout) // allow more time
+	} // end of check
+	return count, readError // pass through
+} // end of Read
+
+func fetchOnce(parent context.Context, client *http.Client, address string, handler responseHandler) error { // one request
+	requestContext, cancel := context.WithTimeout(parent, requestTimeout) // hard deadline
+	defer cancel()                                                        // release resources
+	idleTimer := time.AfterFunc(idleTimeout, cancel)                      // stall deadline
+	defer idleTimer.Stop()                                                // stop the timer
+
+	request, requestError := http.NewRequestWithContext(requestContext, http.MethodGet, address, nil) // build request
+	if requestError != nil {                                                                          // bad URL
+		return fmt.Errorf("%w: %v", errPermanent, requestError) // do not retry
+	} // end of check
+	request.Header.Set("User-Agent", userAgent)   // identify ourselves
+	response, responseError := client.Do(request) // send request
+	if responseError != nil {                     // network failure
+		return responseError // retryable
+	} // end of check
+	defer response.Body.Close() // free the connection
+
+	switch code := response.StatusCode; { // classify the status
+	case code == http.StatusOK: // success
+		return handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
+	case code == http.StatusRequestTimeout, code == http.StatusTooManyRequests: // temporary refusal
+		fallthrough // same treatment as server errors
+	case code >= http.StatusInternalServerError: // server error
+		return fmt.Errorf("temporary HTTP status %d", code) // retryable
+	default: // 404, 403 and so on
+		return fmt.Errorf("%w: HTTP status %d", errPermanent, code) // do not retry
+	} // end of switch
+} // end of fetchOnce
+
+func fetchWithRetry(parent context.Context, client *http.Client, address string, handler responseHandler) error { // retry wrapper
+	attempt := 1 // first try
+retry: // jump target for another try
+	slog.Debug("requesting", "url", address, "attempt", attempt)                                                       // log the try
+	fetchError := fetchOnce(parent, client, address, handler)                                                          // perform it
+	if fetchError == nil || errors.Is(fetchError, errPermanent) || attempt >= maximumAttempts || parent.Err() != nil { // finished
+		return fetchError // success or final error
+	} // end of check
+	slog.Debug("will retry", "url", address, "error", fetchError) // log the reason
+	select {                                                      // wait, unless cancelled
+	case <-parent.Done(): // Ctrl+C
+		return parent.Err() // stop now
+	case <-time.After(time.Duration(attempt*attempt) * 2 * time.Second): // growing delay
+	} // end of select
+	attempt++  // count the try
+	goto retry // try again
+} // end of fetchWithRetry
+
+func makeFileName(address *url.URL) string { // safe local name from a URL
+	name := strings.Map(func(character rune) rune { // filter characters
+		if character < 32 || strings.ContainsRune(`<>:"/\|?*`, character) { // illegal on some systems
+			return '_' // replace it
+		} // end of check
+		return character // keep it
+	}, path.Base(address.Path)) // last path segment
+	if len(name) > 200 { // too long for many file systems
+		name = name[len(name)-200:] // keep the end and extension
+	} // end of check
+	return name // finished name
+} // end of makeFileName
+
+func extractJobs(content []byte, baseAddress *url.URL) []downloadJob { // unique jobs from HTML
+	seenAddresses := map[string]bool{} // URLs already listed
+	seenNames := map[string]bool{}     // names already taken
+	jobs := []downloadJob{}            // ordered result
+	duplicates := 0                    // removed count
+
+	for _, match := range linkPattern.FindAllSubmatch(content, -1) { // every PDF link
+		reference, parseError := url.Parse(html.UnescapeString(string(match[1]))) // decode and parse
+		if parseError != nil {                                                    // malformed link
+			slog.Debug("bad link", "link", string(match[1]), "error", parseError) // report it
+			continue                                                              // next link
+		} // end of check
+		address := baseAddress.ResolveReference(reference)                                                                          // make absolute
+		address.Fragment = ""                                                                                                       // fragments do not change the file
+		if !strings.EqualFold(strings.TrimPrefix(address.Hostname(), "www."), strings.TrimPrefix(baseAddress.Hostname(), "www.")) { // other site
+			slog.Debug("ignoring external link", "url", address.String()) // report it
+			continue                                                      // next link
+		} // end of check
+		address.Scheme, address.Host = baseAddress.Scheme, baseAddress.Host // one spelling per file
+		key := address.String()                                             // deduplication key
+		if seenAddresses[key] {                                             // duplicate URL
+			duplicates++ // count it
+			continue     // next link
+		} // end of check
+		seenAddresses[key] = true             // remember the URL
+		name := makeFileName(address)         // choose a file name
+		if seenNames[strings.ToLower(name)] { // different URL, same name
+			digest := sha256.Sum256([]byte(key))          // hash the URL
+			name = fmt.Sprintf("%x-%s", digest[:4], name) // add a short hash
+		} // end of check
+		seenNames[strings.ToLower(name)] = true     // reserve the name
+		jobs = append(jobs, downloadJob{key, name}) // add to the list
+	} // end of loop
+	slog.Debug("links processed", "unique", len(jobs), "duplicates", duplicates) // summary
+	return jobs                                                                  // unique list
+} // end of extractJobs
+
+func downloadOne(parent context.Context, client *http.Client, job downloadJob) downloadStatus { // handle one job
+	destination := filepath.Join(outputDirectory, job.fileName)                                     // final path
+	if information, statError := os.Stat(destination); statError == nil && information.Size() > 0 { // exists
+		slog.Debug("skipping existing file", "file", destination) // log skip
+		return statusSkipped                                      // nothing to do
+	} // end of check
+	if downloadError := fetchWithRetry(parent, client, job.address, fileHandler{destination}); downloadError != nil { // download
+		slog.Error("download failed", "url", job.address, "error", downloadError) // log failure
+		return statusFailed                                                       // report failure
+	} // end of check
+	slog.Info("downloaded", "file", destination) // log success
+	return statusDownloaded                      // report success
+} // end of downloadOne
+
+func run() error { // program logic, so deferred calls run before exit
+	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt) // cancel on Ctrl+C
+	defer stop()                                                             // release the handler
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()               // copy safe defaults
+	transport.DialContext = (&net.Dialer{Timeout: connectTimeout}).DialContext // connect limit
+	transport.TLSHandshakeTimeout = connectTimeout                             // TLS limit
+	transport.ResponseHeaderTimeout = headerTimeout                            // header limit
+	client := &http.Client{Transport: transport}                               // shared client
+
+	if directoryError := os.MkdirAll(outputDirectory, 0o755); directoryError != nil { // create folder
+		return directoryError // cannot continue
+	} // end of check
+	page := &pageHandler{}                                                                // holds the listing
+	if pageError := fetchWithRetry(parent, client, pageAddress, page); pageError != nil { // fetch listing
+		return fmt.Errorf("fetching page: %w", pageError) // cannot continue
+	} // end of check
+	jobs := extractJobs(page.content, page.finalAddress) // build the unique list
+	if len(jobs) == 0 {                                  // layout change or block page
+		return errors.New("no PDF links found") // fail loudly
+	} // end of check
+
+	jobQueue := make(chan downloadJob)              // work to do
+	results := make(chan downloadStatus, len(jobs)) // outcomes, never blocks
+	var workers sync.WaitGroup                      // tracks workers
+	for range workerCount {                         // start the pool
+		workers.Add(1) // register worker
+		go func() {    // run concurrently
+			defer workers.Done()        // signal completion
+			for job := range jobQueue { // take jobs until closed
+				results <- downloadOne(parent, client, job) // process and report
+			} // end of job loop
+		}() // start goroutine
+	} // end of pool
+
+queueLoop: // label to leave the loop from inside select
+	for _, job := range jobs { // hand out work
+		select { // send or stop
+		case jobQueue <- job: // a worker took it
+		case <-parent.Done(): // Ctrl+C
+			break queueLoop // stop queuing
+		} // end of select
+	} // end of loop
+	close(jobQueue) // no more work
+	workers.Wait()  // let workers finish
+	close(results)  // no more outcomes
+
+	totals := map[downloadStatus]int{} // count by outcome
+	for status := range results {      // read outcomes
+		totals[status]++ // tally
+	} // end of loop
+	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", totals[statusFailed]) // summary
+	if parent.Err() != nil {                                                                                                                            // interrupted
+		return parent.Err() // report it
+	} else if totals[statusFailed] > 0 { // partial failure
+		return fmt.Errorf("%d downloads failed", totals[statusFailed]) // report it
+	} // end of check
+	return nil // full success
+} // end of run
+
+func main() { // entry point
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))) // debug to console
+	if runError := run(); runError != nil {                                                                 // run the program
+		slog.Error("program ended with an error", "error", runError) // explain
+		os.Exit(1)                                                   // failure exit code
+	} // end of check
+} // end of main

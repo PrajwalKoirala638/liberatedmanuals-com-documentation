@@ -33,13 +33,15 @@ According to the site, these manuals are US Federal Government publications that
 | 🧹  | No duplicates              | Each link is downloaded once                                    |
 | 🛡️  | Safe writes                | A file gets its final name only when complete                   |
 | 🔍  | PDF check                  | Responses that don't start like a PDF are rejected              |
-| 🐢  | Polite                     | One download at a time, at least 11 seconds apart               |
+| 🐢  | Polite                     | One download at a time, at least 73 seconds apart               |
 | ⏱️  | Timeouts                   | A stalled network can't hang the program                        |
 | 🏷️  | Name clashes               | Different links with the same file name get a short hash prefix |
 | 🪵  | Debug logging              | Everything is printed to the console                            |
 | 📦  | No third-party Go packages | Standard library only                                           |
 
 ## 🚀 Quick start
+
+> 🧲 **Want the whole collection?** Use the site’s [torrents](https://www.liberatedmanuals.com/torrents/). The site recommends them, and they avoid the download limit.
 
 ```bash
 git clone https://github.com/PrajwalKoirala638/liberatedmanuals-com-documentation.git
@@ -49,7 +51,7 @@ go run main.go
 
 Press **Ctrl+C** to stop. Run the same command from the same folder to resume.
 
-> ⏳ **Plan for a long run.** The list had 4,792 unique PDFs on 27 December 2026. At 11 seconds each, that is at least **14 hours 38 minutes**, plus any throttle waits.
+> ⏳ **Plan for a long run.** The list had 4,792 unique PDFs on 27 December 2026. At 73 seconds each, that is at least **97 hours (about 4 days)**, plus any throttle waits.
 
 ## ⚙️ How it works
 
@@ -67,11 +69,12 @@ flowchart TD
 
 ## 🚦 Rate limits and retries
 
-The site allows **6 manuals per minute**.
+The site allows **6 manuals per minute** and **50 per hour**.
 
 | Situation                          | What happens                                  |
 | ---------------------------------- | --------------------------------------------- |
 | 🟡 Throttle message or HTTP 429    | Waits 2 minutes and retries until it succeeds |
+| 🕐 Hourly limit message            | Waits 15 minutes and retries                  |
 | 🟠 HTTP 403                        | Retries up to 3 times, 2 minutes apart        |
 | 🔴 3 files in a row still refused  | Waits 15 minutes and tries them again         |
 | 🛑 4 long waits without a download | Stops                                         |
@@ -84,17 +87,18 @@ The site allows **6 manuals per minute**.
 
 Edit the constants at the top of `main.go`:
 
-| Constant          | Default | Meaning                         |
-| ----------------- | ------- | ------------------------------- |
-| `outputDirectory` | `PDFs`  | Download folder                 |
-| `requestInterval` | 11 s    | Gap between request starts      |
-| `maximumAttempts` | 3       | Attempts for temporary errors   |
-| `connectTimeout`  | 15 s    | Connect and TLS handshake limit |
-| `headerTimeout`   | 30 s    | Wait for response headers       |
-| `idleTimeout`     | 60 s    | Longest pause with no data      |
-| `requestTimeout`  | 30 min  | Total limit per request         |
-| `throttleDelay`   | 2 min   | Wait after a throttle or 403    |
-| `blockedDelay`    | 15 min  | Wait after repeated refusals    |
+| Constant          | Default | Meaning                             |
+| ----------------- | ------- | ----------------------------------- |
+| `outputDirectory` | `PDFs`  | Download folder                     |
+| `requestInterval` | 73 s    | Gap between request starts          |
+| `maximumAttempts` | 3       | Attempts for temporary errors       |
+| `connectTimeout`  | 15 s    | Connect and TLS handshake limit     |
+| `headerTimeout`   | 30 s    | Wait for response headers           |
+| `idleTimeout`     | 60 s    | Longest pause with no data          |
+| `requestTimeout`  | 30 min  | Total limit per request             |
+| `throttleDelay`   | 2 min   | Wait after a throttle or 403        |
+| `hourlyDelay`     | 15 min  | Wait after the hourly limit message |
+| `blockedDelay`    | 15 min  | Wait after repeated refusals        |
 
 ## 🖥️ Reading the logs
 
@@ -334,7 +338,7 @@ The total has not been measured. Watch the size of `PDFs/` as it grows and use a
 Yes. Press Ctrl+C and run the program again from the same folder.
 
 **Why is it so slow?**
-The site limits downloads to 6 per minute, and the program respects that.
+The site limits downloads to 50 per hour, and the program respects that.
 
 **Will the files be searchable?**
 Some PDFs may be scanned images. Those need OCR before text search works.

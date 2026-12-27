@@ -31,9 +31,9 @@ const ( // fixed settings
 	connectTimeout  = 15 * time.Second                                                                                                 // limit for connecting
 	headerTimeout   = 30 * time.Second                                                                                                 // limit for response headers
 	maximumPageSize = 50 << 20                                                                                                         // 50 MiB cap on the listing page
-	requestInterval = 11 * time.Second                                                                                                 // under 6 requests per minute
+	requestInterval = 73 * time.Second                                                                                                 // under 50 requests per hour
 	throttleDelay   = 2 * time.Minute                                                                                                  // wait after being throttled
-	throttleMessage = "accesses are throttled"                                                                                         // text the site sends
+	hourlyDelay     = 15 * time.Minute                                                                                                 // wait after the hourly limit notice
 	forbiddenLimit  = 3                                                                                                                // 403 waits per file, and blocked files in a row
 	blockedDelay    = 15 * time.Minute                                                                                                 // long wait when the server keeps refusing
 	blockedLimit    = 4                                                                                                                // long waits without a download before stopping
@@ -47,7 +47,21 @@ var errThrottled = errors.New("throttled by the server") // wait, then try again
 
 var errForbidden = fmt.Errorf("%w: HTTP status 403", errPermanent) // refused by the server
 
+var errHourlyLimit = fmt.Errorf("%w: hourly limit", errThrottled) // a longer wait is needed
+
 var nextRequestTime time.Time // earliest start of the next request
+
+func noticeError(text string) error { // recognize the site's limit messages
+	lower := strings.ToLower(text) // ignore letter case
+	switch {                       // which notice is it
+	case !strings.Contains(lower, "accesses are throttled") && !strings.Contains(lower, "accesses are limited"): // neither
+		return nil // not a notice
+	case strings.Contains(lower, "last hour"): // hourly limit
+		return errHourlyLimit // long wait
+	default: // per-minute limit
+		return errThrottled // short wait
+	} // end of switch
+} // end of noticeError
 
 type downloadStatus int // result of one download
 
@@ -80,8 +94,8 @@ func (handler *pageHandler) handle(body io.Reader, finalAddress *url.URL) error 
 	if len(content) > maximumPageSize { // refuse a truncated list
 		return fmt.Errorf("%w: page is too large", errPermanent) // do not retry
 	} // end of check
-	if strings.Contains(strings.ToLower(string(content)), throttleMessage) { // throttle notice
-		return errThrottled // wait and retry
+	if notice := noticeError(string(content)); notice != nil { // limit notice
+		return notice // wait and retry
 	} // end of check
 	handler.content, handler.finalAddress = content, finalAddress // keep results
 	return nil                                                    // success
@@ -104,9 +118,9 @@ func (handler fileHandler) handle(body io.Reader, _ *url.URL) error { // write t
 		return fmt.Errorf("reading header: %w", readError) // retryable
 	} // end of check
 	if string(header) != "%PDF-" { // reject HTML error pages
-		notice, _ := io.ReadAll(io.LimitReader(body, 4096))                                    // read the message
-		if strings.Contains(strings.ToLower(string(header)+string(notice)), throttleMessage) { // throttle notice
-			return errThrottled // wait and retry
+		notice, _ := io.ReadAll(io.LimitReader(body, 4096))                      // read the message
+		if limit := noticeError(string(header) + string(notice)); limit != nil { // limit notice
+			return limit // wait and retry
 		} // end of check
 		return fmt.Errorf("%w: response is not a PDF", errPermanent) // do not retry
 	} // end of check
@@ -162,9 +176,12 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 	case code == http.StatusOK: // success
 		return handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
 	case code == http.StatusForbidden: // refused
-		reason, _ := io.ReadAll(io.LimitReader(response.Body, 300))            // why, if the server says
+		reason, _ := io.ReadAll(io.LimitReader(response.Body, 1024))           // why, if the server says
 		slog.Debug("server refused", "status", code, "reason", string(reason)) // show it
-		return errForbidden                                                    // wait before trying again
+		if limit := noticeError(string(reason)); limit != nil {                // a limit sent as 403
+			return limit // wait for the limit to pass
+		} // end of check
+		return errForbidden // wait before trying again
 	case code == http.StatusTooManyRequests: // rate limit
 		return errThrottled // wait and retry
 	case code == http.StatusRequestTimeout: // temporary refusal
@@ -197,8 +214,12 @@ retry: // jump target for another try
 		if retryForbidden { // limited retries
 			forbiddenWaits++ // count this wait
 		} // end of check
-		slog.Info("server is limiting us, waiting", "delay", throttleDelay, "url", address) // explain the pause
-		if waitError := pause(parent, throttleDelay); waitError != nil {                    // wait it out
+		delay := throttleDelay                     // short wait
+		if errors.Is(fetchError, errHourlyLimit) { // hourly notice
+			delay = hourlyDelay // long wait
+		} // end of check
+		slog.Info("server is limiting us, waiting", "delay", delay, "url", address) // explain the pause
+		if waitError := pause(parent, delay); waitError != nil {                    // wait it out
 			return waitError // Ctrl+C
 		} // end of check
 		goto retry // does not use up an attempt

@@ -4,6 +4,7 @@ package main // executable program
 import ( // standard library only
 	"context"       // cancellation and timeouts
 	"crypto/sha256" // hashes to separate clashing file names
+	"database/sql"  // database access
 	"errors"        // error creation and inspection
 	"fmt"           // string formatting
 	"html"          // decoding HTML entities
@@ -17,39 +18,99 @@ import ( // standard library only
 	"path"          // URL path handling
 	"path/filepath" // local path handling
 	"regexp"        // finding links
+	"strconv"       // reading Retry-After
 	"strings"       // string helpers
 	"time"          // durations
+
+	_ "modernc.org/sqlite" // SQLite driver written in pure Go
 ) // end of imports
 
 const ( // fixed settings
-	pageAddress     = "https://www.liberatedmanuals.com/all.mpl"                                                                       // page listing the manuals
-	outputDirectory = "PDFs"                                                                                                           // download folder
-	userAgent       = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" // browser identity
-	maximumAttempts = 3                                                                                                                // tries per request
-	requestTimeout  = 30 * time.Minute                                                                                                 // hard limit for one request
-	idleTimeout     = 60 * time.Second                                                                                                 // limit for receiving no data
-	connectTimeout  = 15 * time.Second                                                                                                 // limit for connecting
-	headerTimeout   = 30 * time.Second                                                                                                 // limit for response headers
-	maximumPageSize = 50 << 20                                                                                                         // 50 MiB cap on the listing page
-	requestInterval = 73 * time.Second                                                                                                 // under 50 requests per hour
-	throttleDelay   = 2 * time.Minute                                                                                                  // wait after being throttled
-	hourlyDelay     = 15 * time.Minute                                                                                                 // wait after the hourly limit notice
-	forbiddenLimit  = 3                                                                                                                // 403 waits per file, and blocked files in a row
-	blockedDelay    = 15 * time.Minute                                                                                                 // long wait when the server keeps refusing
-	blockedLimit    = 4                                                                                                                // long waits without a download before stopping
+	pageAddress      = "https://www.liberatedmanuals.com/all.mpl"                                                                       // page listing the manuals
+	outputDirectory  = "PDFs"                                                                                                           // download folder
+	databaseFile     = "liberatedmanuals.db"                                                                                            // the only state file: request history
+	userAgent        = "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36" // browser identity
+	maximumAttempts  = 3                                                                                                                // tries per request
+	maximumRedirects = 10                                                                                                               // redirect hops per try
+	requestTimeout   = 60 * time.Minute                                                                                                 // hard limit for one request
+	idleTimeout      = 5 * time.Minute                                                                                                  // limit for receiving no data
+	connectTimeout   = 15 * time.Second                                                                                                 // limit for connecting
+	headerTimeout    = 60 * time.Second                                                                                                 // limit for response headers
+	shortWindow      = 2 * time.Minute                                                                                                  // short rate window
+	shortLimit       = 6                                                                                                                // requests per short window
+	longWindow       = time.Hour                                                                                                        // long rate window
+	longLimit        = 50                                                                                                               // requests per long window
+	windowMargin     = 5 * time.Second                                                                                                  // safety margin for clock and network jitter
+	throttleDelay    = 2 * time.Minute                                                                                                  // wait after being throttled
+	hourlyDelay      = 15 * time.Minute                                                                                                 // wait after the hourly limit notice
+	forbiddenLimit   = 3                                                                                                                // 403 waits per file, and blocked files in a row
+	blockedDelay     = 15 * time.Minute                                                                                                 // long wait when the server keeps refusing
+	blockedLimit     = 4                                                                                                                // long waits without a download before stopping
 ) // end of settings
 
 var linkPattern = regexp.MustCompile(`(?i)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`) // every link: double, single or no quotes
 
-var errPermanent = errors.New("permanent failure") // marks errors not worth retrying
+var ( // error categories
+	errPermanent   = errors.New("permanent failure")                 // not worth retrying
+	errThrottled   = errors.New("throttled by the server")           // wait, then try again
+	errForbidden   = fmt.Errorf("%w: HTTP status 403", errPermanent) // refused by the server
+	errHourlyLimit = fmt.Errorf("%w: hourly limit", errThrottled)    // a longer wait is needed
+) // end of errors
 
-var errThrottled = errors.New("throttled by the server") // wait, then try again
+type rateLimiter struct { // rolling-window request limiter
+	database *sql.DB // stores the start time of each request
+} // end of rateLimiter
 
-var errForbidden = fmt.Errorf("%w: HTTP status 403", errPermanent) // refused by the server
+func openRateLimiter(parent context.Context) (*rateLimiter, error) { // open or create the database
+	database, openError := sql.Open("sqlite", databaseFile+"?_pragma=busy_timeout(5000)") // wait if briefly locked
+	if openError != nil {                                                                 // driver problem
+		return nil, openError // cannot continue
+	} // end of check
+	database.SetMaxOpenConns(1)                                                                                                               // one connection is enough
+	if _, createError := database.ExecContext(parent, `CREATE TABLE IF NOT EXISTS requests (sent_at INTEGER NOT NULL)`); createError != nil { // create the table
+		database.Close()        // release the file
+		return nil, createError // cannot continue
+	} // end of check
+	return &rateLimiter{database}, nil // ready
+} // end of openRateLimiter
 
-var errHourlyLimit = fmt.Errorf("%w: hourly limit", errThrottled) // a longer wait is needed
+func (limiter *rateLimiter) slotDelay(parent context.Context, limit int, window time.Duration) (time.Duration, error) { // wait needed for one window
+	var sentAt int64                                                                                                                                     // time of the request that fills the window
+	queryError := limiter.database.QueryRowContext(parent, `SELECT sent_at FROM requests ORDER BY sent_at DESC LIMIT 1 OFFSET ?`, limit-1).Scan(&sentAt) // newest first
+	if errors.Is(queryError, sql.ErrNoRows) {                                                                                                            // fewer requests than the limit
+		return 0, nil // no wait
+	} // end of check
+	if queryError != nil { // database problem
+		return 0, queryError // report it
+	} // end of check
+	return time.Until(time.Unix(0, sentAt).Add(window + windowMargin)), nil // time until that request expires
+} // end of slotDelay
 
-var nextRequestTime time.Time // earliest start of the next request
+func (limiter *rateLimiter) wait(parent context.Context) error { // block until a request is allowed
+	for { // check again after every pause
+		expired := time.Now().Add(-longWindow - windowMargin).UnixNano()                                                                    // cutoff for old rows
+		if _, deleteError := limiter.database.ExecContext(parent, `DELETE FROM requests WHERE sent_at <= ?`, expired); deleteError != nil { // keep the table small
+			return fmt.Errorf("cleaning request history: %w", deleteError) // never send without the history
+		} // end of check
+		shortDelay, shortError := limiter.slotDelay(parent, shortLimit, shortWindow) // short window
+		longDelay, longError := limiter.slotDelay(parent, longLimit, longWindow)     // long window
+		if queryError := errors.Join(shortError, longError); queryError != nil {     // database problem
+			return fmt.Errorf("reading request history: %w", queryError) // never send without the history
+		} // end of check
+		delay := max(shortDelay, longDelay) // the stricter limit wins
+		if delay <= 0 {                     // allowed now
+			break // leave the loop
+		} // end of check
+		slog.Info("rate limit, waiting", "delay", delay.Round(time.Second)) // explain
+		if waitError := pause(parent, delay); waitError != nil {            // wait
+			return waitError // Ctrl+C
+		} // end of check
+	} // end of loop
+	if _, insertError := limiter.database.ExecContext(parent, `INSERT INTO requests (sent_at) VALUES (?)`, time.Now().UnixNano()); insertError != nil { // record this request
+		return fmt.Errorf("saving request history: %w", insertError) // never send unrecorded
+	} // end of check
+	return nil // go ahead
+} // end of wait
 
 func noticeError(text string) error { // recognize the site's limit messages
 	lower := strings.ToLower(text) // ignore letter case
@@ -58,7 +119,7 @@ func noticeError(text string) error { // recognize the site's limit messages
 		return nil // not a notice
 	case strings.Contains(lower, "last hour"): // hourly limit
 		return errHourlyLimit // long wait
-	default: // per-minute limit
+	default: // short limit
 		return errThrottled // short wait
 	} // end of switch
 } // end of noticeError
@@ -87,12 +148,9 @@ type pageHandler struct { // collects the listing page
 } // end of pageHandler
 
 func (handler *pageHandler) handle(body io.Reader, finalAddress *url.URL) error { // read the page
-	content, readError := io.ReadAll(io.LimitReader(body, maximumPageSize+1)) // bounded read
-	if readError != nil {                                                     // network problem
+	content, readError := io.ReadAll(body) // read everything
+	if readError != nil {                  // network problem
 		return readError // retryable
-	} // end of check
-	if len(content) > maximumPageSize { // refuse a truncated list
-		return fmt.Errorf("%w: page is too large", errPermanent) // do not retry
 	} // end of check
 	if notice := noticeError(string(content)); notice != nil { // limit notice
 		return notice // wait and retry
@@ -106,6 +164,19 @@ type fileHandler struct { // saves a PDF
 } // end of fileHandler
 
 func (handler fileHandler) handle(body io.Reader, _ *url.URL) error { // write the file safely
+	header := make([]byte, 5)                     // room for the PDF signature
+	count, readError := io.ReadFull(body, header) // read the signature
+	if string(header[:count]) != "%PDF-" {        // not a PDF
+		rest, _ := io.ReadAll(io.LimitReader(body, 4096))                              // read the message
+		if limit := noticeError(string(header[:count]) + string(rest)); limit != nil { // limit notice
+			return limit // wait and retry
+		} // end of check
+		if readError != nil { // transfer problem
+			return fmt.Errorf("reading header: %w", readError) // retryable
+		} // end of check
+		return fmt.Errorf("%w: response is not a PDF", errPermanent) // do not retry
+	} // end of check
+
 	temporaryFile, createError := os.CreateTemp(outputDirectory, "*.part") // partial files never look complete
 	if createError != nil {                                                // disk problem
 		return fmt.Errorf("%w: %v", errPermanent, createError) // do not retry
@@ -113,24 +184,16 @@ func (handler fileHandler) handle(body io.Reader, _ *url.URL) error { // write t
 	defer os.Remove(temporaryFile.Name()) // clean up (harmless after rename)
 	defer temporaryFile.Close()           // close on every path
 
-	header := make([]byte, 5)                                        // room for the PDF signature
-	if _, readError := io.ReadFull(body, header); readError != nil { // read the signature
-		return fmt.Errorf("reading header: %w", readError) // retryable
-	} // end of check
-	if string(header) != "%PDF-" { // reject HTML error pages
-		notice, _ := io.ReadAll(io.LimitReader(body, 4096))                      // read the message
-		if limit := noticeError(string(header) + string(notice)); limit != nil { // limit notice
-			return limit // wait and retry
-		} // end of check
-		return fmt.Errorf("%w: response is not a PDF", errPermanent) // do not retry
-	} // end of check
 	if _, writeError := temporaryFile.Write(header); writeError != nil { // keep the signature
 		return writeError // report failure
 	} // end of check
 	if _, copyError := io.Copy(temporaryFile, body); copyError != nil { // stream the rest
 		return copyError // short or stalled download
 	} // end of check
-	if closeError := temporaryFile.Close(); closeError != nil { // flush to disk
+	if syncError := temporaryFile.Sync(); syncError != nil { // force to disk
+		return syncError // report failure
+	} // end of check
+	if closeError := temporaryFile.Close(); closeError != nil { // close before renaming
 		return closeError // report failure
 	} // end of check
 	return os.Rename(temporaryFile.Name(), handler.destination) // publish the complete file
@@ -149,11 +212,15 @@ func (reader idleReader) Read(buffer []byte) (int, error) { // read and reset th
 	return count, readError // pass through
 } // end of Read
 
-func fetchOnce(parent context.Context, client *http.Client, address string, handler responseHandler) error { // one request
-	if waitError := pause(parent, time.Until(nextRequestTime)); waitError != nil { // pace requests
-		return waitError // Ctrl+C
+type downloader struct { // shared state
+	client  *http.Client // HTTP client
+	limiter *rateLimiter // request limiter
+} // end of downloader
+
+func (loader *downloader) send(parent context.Context, address string, handler responseHandler) (string, error) { // one HTTP request
+	if waitError := loader.limiter.wait(parent); waitError != nil { // respect the limits
+		return "", waitError // Ctrl+C
 	} // end of check
-	nextRequestTime = time.Now().Add(requestInterval) // reserve the next slot
 
 	requestContext, cancel := context.WithTimeout(parent, requestTimeout) // hard deadline
 	defer cancel()                                                        // release resources
@@ -162,35 +229,57 @@ func fetchOnce(parent context.Context, client *http.Client, address string, hand
 
 	request, requestError := http.NewRequestWithContext(requestContext, http.MethodGet, address, nil) // build request
 	if requestError != nil {                                                                          // bad URL
-		return fmt.Errorf("%w: %v", errPermanent, requestError) // do not retry
+		return "", fmt.Errorf("%w: %v", errPermanent, requestError) // do not retry
 	} // end of check
 	request.Header.Set("User-Agent", userAgent)                   // send the browser identity
 	request.Header.Set("Accept", "text/html,application/pdf,*/*") // some servers expect this
-	response, responseError := client.Do(request)                 // send request
+	response, responseError := loader.client.Do(request)          // send request
 	if responseError != nil {                                     // network failure
-		return responseError // retryable
+		return "", responseError // retryable
 	} // end of check
 	defer response.Body.Close() // free the connection
 
 	switch code := response.StatusCode; { // classify the status
 	case code == http.StatusOK: // success
-		return handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
+		return "", handler.handle(idleReader{response.Body, idleTimer}, response.Request.URL) // consume body
+	case code >= http.StatusMultipleChoices && code < http.StatusBadRequest: // redirect
+		target, locationError := response.Location() // where to go
+		if locationError != nil {                    // no destination
+			return "", fmt.Errorf("%w: %v", errPermanent, locationError) // do not retry
+		} // end of check
+		return target.String(), nil // follow it under the limiter
 	case code == http.StatusForbidden: // refused
 		reason, _ := io.ReadAll(io.LimitReader(response.Body, 1024))           // why, if the server says
 		slog.Debug("server refused", "status", code, "reason", string(reason)) // show it
 		if limit := noticeError(string(reason)); limit != nil {                // a limit sent as 403
-			return limit // wait for the limit to pass
+			return "", limit // wait for the limit to pass
 		} // end of check
-		return errForbidden // wait before trying again
+		return "", errForbidden // wait before trying again
 	case code == http.StatusTooManyRequests: // rate limit
-		return errThrottled // wait and retry
+		if seconds, parseError := strconv.Atoi(response.Header.Get("Retry-After")); parseError == nil && seconds > 0 { // server's own delay
+			if waitError := pause(parent, time.Duration(seconds)*time.Second); waitError != nil { // obey it
+				return "", waitError // Ctrl+C
+			} // end of check
+		} // end of check
+		return "", errThrottled // wait and retry
 	case code == http.StatusRequestTimeout: // temporary refusal
 		fallthrough // same treatment as server errors
 	case code >= http.StatusInternalServerError: // server error
-		return fmt.Errorf("temporary HTTP status %d", code) // retryable
-	default: // 404, 403 and so on
-		return fmt.Errorf("%w: HTTP status %d", errPermanent, code) // do not retry
+		return "", fmt.Errorf("temporary HTTP status %d", code) // retryable
+	default: // 404 and so on
+		return "", fmt.Errorf("%w: HTTP status %d", errPermanent, code) // do not retry
 	} // end of switch
+} // end of send
+
+func (loader *downloader) fetchOnce(parent context.Context, address string, handler responseHandler) error { // follow redirects
+	for range maximumRedirects { // bounded hops
+		next, sendError := loader.send(parent, address, handler) // one request
+		if sendError != nil || next == "" {                      // finished
+			return sendError // result
+		} // end of check
+		address = next // follow the redirect
+	} // end of loop
+	return fmt.Errorf("%w: too many redirects", errPermanent) // give up
 } // end of fetchOnce
 
 func pause(parent context.Context, delay time.Duration) error { // wait, unless cancelled
@@ -203,12 +292,12 @@ func pause(parent context.Context, delay time.Duration) error { // wait, unless 
 	} // end of select
 } // end of pause
 
-func fetchWithRetry(parent context.Context, client *http.Client, address string, handler responseHandler) error { // retry wrapper
+func (loader *downloader) fetchWithRetry(parent context.Context, address string, handler responseHandler) error { // retry wrapper
 	attempt := 1        // first try
 	forbiddenWaits := 0 // waits caused by 403
 retry: // jump target for another try
 	slog.Debug("requesting", "url", address, "attempt", attempt)                             // log the try
-	fetchError := fetchOnce(parent, client, address, handler)                                // perform it
+	fetchError := loader.fetchOnce(parent, address, handler)                                 // perform it
 	retryForbidden := errors.Is(fetchError, errForbidden) && forbiddenWaits < forbiddenLimit // 403 worth another try
 	if (errors.Is(fetchError, errThrottled) || retryForbidden) && parent.Err() == nil {      // wait and retry
 		if retryForbidden { // limited retries
@@ -227,7 +316,7 @@ retry: // jump target for another try
 	if fetchError == nil || errors.Is(fetchError, errPermanent) || attempt >= maximumAttempts || parent.Err() != nil { // finished
 		return fetchError // success or final error
 	} // end of check
-	slog.Debug("will retry", "url", address, "error", fetchError)                                   // log the reason
+	slog.Warn("will retry", "url", address, "error", fetchError)                                    // log the reason
 	if waitError := pause(parent, time.Duration(attempt*attempt)*2*time.Second); waitError != nil { // growing delay
 		return waitError // Ctrl+C
 	} // end of check
@@ -243,7 +332,7 @@ func makeFileName(address *url.URL) string { // safe local name from a URL
 		return character // keep it
 	}, path.Base(address.Path)) // last path segment
 	if len(name) > 200 { // too long for many file systems
-		name = name[len(name)-200:] // keep the end and extension
+		name = strings.ToValidUTF8(name[len(name)-200:], "") // keep the end without broken characters
 	} // end of check
 	return name // finished name
 } // end of makeFileName
@@ -254,7 +343,7 @@ func extractJobs(content []byte, baseAddress *url.URL) []downloadJob { // unique
 	jobs := []downloadJob{}            // ordered result
 	duplicates := 0                    // removed count
 
-	for _, match := range linkPattern.FindAllSubmatch(content, -1) { // every PDF link
+	for _, match := range linkPattern.FindAllSubmatch(content, -1) { // every link
 		link := strings.TrimSpace(html.UnescapeString(string(match[1]) + string(match[2]) + string(match[3]))) // only one group is filled
 		reference, parseError := url.Parse(link)                                                               // parse the link
 		if parseError != nil {                                                                                 // malformed link
@@ -289,38 +378,69 @@ func extractJobs(content []byte, baseAddress *url.URL) []downloadJob { // unique
 	return jobs                                                                  // unique list
 } // end of extractJobs
 
-func downloadOne(parent context.Context, client *http.Client, job downloadJob) downloadStatus { // handle one job
-	destination := filepath.Join(outputDirectory, job.fileName)                                     // final path
-	if information, statError := os.Stat(destination); statError == nil && information.Size() > 0 { // exists
+func alreadySaved(job downloadJob) bool { // is the file on disk
+	information, statError := os.Stat(filepath.Join(outputDirectory, job.fileName)) // look it up
+	return statError == nil && information.Size() > 0                               // present and not empty
+} // end of alreadySaved
+
+func (loader *downloader) downloadOne(parent context.Context, job downloadJob) downloadStatus { // handle one job
+	destination := filepath.Join(outputDirectory, job.fileName) // final path
+	if alreadySaved(job) {                                      // exists
 		slog.Debug("skipping existing file", "file", destination) // log skip
 		return statusSkipped                                      // nothing to do
 	} // end of check
-	if downloadError := fetchWithRetry(parent, client, job.address, fileHandler{destination}); downloadError != nil { // download
+	started := time.Now()                                                                                            // for the duration log
+	if downloadError := loader.fetchWithRetry(parent, job.address, fileHandler{destination}); downloadError != nil { // download
 		slog.Error("download failed", "url", job.address, "error", downloadError) // log failure
 		if errors.Is(downloadError, errForbidden) {                               // refused every time
 			return statusBlocked // report the block
 		} // end of check
 		return statusFailed // report failure
 	} // end of check
-	slog.Info("downloaded", "file", destination) // log success
-	return statusDownloaded                      // report success
+	slog.Info("downloaded", "file", destination, "took", time.Since(started).Round(time.Second)) // log success
+	return statusDownloaded                                                                      // report success
 } // end of downloadOne
 
 func run() error { // program logic, so deferred calls run before exit
 	parent, stop := signal.NotifyContext(context.Background(), os.Interrupt) // cancel on Ctrl+C
 	defer stop()                                                             // release the handler
+	go func() {                                                              // watch in the background
+		<-parent.Done() // first Ctrl+C
+		stop()          // a second Ctrl+C now kills the program
+	}() // start watching
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()               // copy safe defaults
 	transport.DialContext = (&net.Dialer{Timeout: connectTimeout}).DialContext // connect limit
 	transport.TLSHandshakeTimeout = connectTimeout                             // TLS limit
 	transport.ResponseHeaderTimeout = headerTimeout                            // header limit
-	client := &http.Client{Transport: transport}                               // shared client
+	client := &http.Client{                                                    // shared client
+		Transport: transport, // configured transport
+		CheckRedirect: func(*http.Request, []*http.Request) error { // no automatic redirects
+			return http.ErrUseLastResponse // so every hop is counted
+		}, // end of redirect rule
+	} // end of client
 
 	if directoryError := os.MkdirAll(outputDirectory, 0o755); directoryError != nil { // create folder
 		return directoryError // cannot continue
 	} // end of check
-	page := &pageHandler{}                                                                // holds the listing
-	if pageError := fetchWithRetry(parent, client, pageAddress, page); pageError != nil { // fetch listing
+	leftovers, globError := filepath.Glob(filepath.Join(outputDirectory, "*.part")) // files from interrupted runs
+	if globError != nil {                                                           // bad pattern
+		return globError // cannot continue
+	} // end of check
+	for _, leftover := range leftovers { // each partial file
+		if removeError := os.Remove(leftover); removeError != nil { // delete it
+			slog.Warn("cannot remove partial file", "file", leftover, "error", removeError) // explain
+		} // end of check
+	} // end of loop
+
+	limiter, databaseError := openRateLimiter(parent) // request history
+	if databaseError != nil {                         // database problem
+		return fmt.Errorf("opening database: %w", databaseError) // cannot continue
+	} // end of check
+	defer limiter.database.Close()                                                       // close on exit
+	loader := &downloader{client, limiter}                                               // ready to download
+	page := &pageHandler{}                                                               // holds the listing
+	if pageError := loader.fetchWithRetry(parent, pageAddress, page); pageError != nil { // fetch listing
 		return fmt.Errorf("fetching page: %w", pageError) // cannot continue
 	} // end of check
 	jobs := extractJobs(page.content, page.finalAddress) // build the unique list
@@ -330,15 +450,23 @@ func run() error { // program logic, so deferred calls run before exit
 		return errors.New("no PDF links found")                                                                                // fail loudly
 	} // end of check
 
-	slog.Info("starting downloads", "files", len(jobs), "longestWait", time.Duration(len(jobs))*requestInterval) // time estimate
-	statuses := map[int]downloadStatus{}                                                                         // latest result of each job
-	blockedInRow := 0                                                                                            // refused files without a success
-	firstBlocked := 0                                                                                            // where the refusals began
-	longWaits := 0                                                                                               // long waits without a download
-	for index := 0; index < len(jobs) && parent.Err() == nil; index++ {                                          // one file at a time
-		status := downloadOne(parent, client, jobs[index]) // download one
-		statuses[index] = status                           // remember the result
-		switch status {                                    // watch for a lasting block
+	missing := 0               // files still to fetch
+	for _, job := range jobs { // check each one
+		if !alreadySaved(job) { // not on disk
+			missing++ // count it
+		} // end of check
+	} // end of loop
+	estimate := time.Duration(missing) * longWindow / longLimit                                    // pace set by the hourly limit
+	slog.Info("starting downloads", "files", len(jobs), "missing", missing, "roughTime", estimate) // overview
+
+	statuses := map[int]downloadStatus{}                                // latest result of each job
+	blockedInRow := 0                                                   // refused files without a success
+	firstBlocked := 0                                                   // where the refusals began
+	longWaits := 0                                                      // long waits without a download
+	for index := 0; index < len(jobs) && parent.Err() == nil; index++ { // one file at a time
+		status := loader.downloadOne(parent, jobs[index]) // download one
+		statuses[index] = status                          // remember the result
+		switch status {                                   // watch for a lasting block
 		case statusBlocked: // refused
 			if blockedInRow == 0 { // first refusal
 				firstBlocked = index // remember the place
@@ -361,15 +489,17 @@ func run() error { // program logic, so deferred calls run before exit
 		} // end of check
 		index, blockedInRow = firstBlocked-1, 0 // go back to the refused files
 	} // end of loop
+
 	totals := map[downloadStatus]int{} // count by outcome
 	for _, status := range statuses {  // read results
 		totals[status]++ // tally
 	} // end of loop
-	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", totals[statusFailed]+totals[statusBlocked]) // summary
-	if parent.Err() != nil {                                                                                                                                                  // interrupted
+	failed := totals[statusFailed] + totals[statusBlocked]                                                                                // all failures
+	slog.Info("finished", "found", len(jobs), "downloaded", totals[statusDownloaded], "skipped", totals[statusSkipped], "failed", failed) // summary
+	if parent.Err() != nil {                                                                                                              // interrupted
 		return parent.Err() // report it
-	} else if totals[statusFailed]+totals[statusBlocked] > 0 { // partial failure
-		return fmt.Errorf("%d downloads failed", totals[statusFailed]+totals[statusBlocked]) // report it
+	} else if failed > 0 { // partial failure
+		return fmt.Errorf("%d downloads failed", failed) // report it
 	} // end of check
 	return nil // full success
 } // end of run
